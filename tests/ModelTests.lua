@@ -73,4 +73,109 @@ assert(M.ShouldAlert(alerted, "other", cheap, 200, 3600))
 M.Prune(alerted, 10 ^ 7, 100)
 assert(next(alerted) == nil)
 assert(M.TraderStale(nil, 0) and M.TraderStale({ time = 0 }, 8 * 24 * 3600) and not M.TraderStale({ time = 0 }, 3600))
+-- best rule wins over first rule
+local rules = { rule({ name = "loose", maxUnitPrice = 100 }), rule({ name = "tight", belowPct = 50 }) }
+local best = M.BestRule(rules, listing(), { Avg = 200 }, nil)
+assert(best.name == "tight", "biggest discount wins")
+assert(M.BestRule({ rule({ maxUnitPrice = 1 }) }, listing(), nil, nil) == nil)
+-- gap store is per guild
+local gstore = {}
+M.Record(gstore, listing({ uniqueId = "a", unitPrice = 100, guildId = 1 }))
+M.Record(gstore, listing({ uniqueId = "b", unitPrice = 500, guildId = 2 }))
+assert(select(2, M.CheapestOther(gstore, listing({ uniqueId = "a", guildId = 1 }))) == 0)
+-- sanitize and warnings
+local s = M.Sanitize(rule({ belowPct = 250, minStack = 2.7, minOthers = 0 }))
+assert(s.belowPct == 100 and s.minStack == 2 and s.minOthers == 1)
+assert(M.RuleWarning(rule()) ~= "" and M.RuleWarning(rule({ maxUnitPrice = 1 })) == "")
+assert(M.RuleWarning(rule({ maxUnitPrice = 1, minTotalPrice = 5, maxTotalPrice = 2 })) ~= "")
+-- deal expiry
+local deals = { { expiresAt = 100 }, { expiresAt = 500 }, {} }
+assert(M.PruneDeals(deals, 200) == 1 and #deals == 2)
+-- search cache
+local cache = {}
+M.CacheAdd(cache, listing({ uniqueId = "x1", name = "Potion of Speed", unitPrice = 90 }), 100)
+M.CacheAdd(cache, listing({ uniqueId = "x2", name = "Dreugh Wax", unitPrice = 50, guildId = 2, secondsLeft = 60 }), 100)
+assert(#M.CacheSearch(cache, "", 0, 100) == 2)
+assert(#M.CacheSearch(cache, "speed potion", 0, 100) == 1)
+assert(#M.CacheSearch(cache, "", 2, 100) == 1)
+assert(M.CacheSearch(cache, "", 0, 100)[1].unitPrice == 50, "cheapest first")
+assert(#M.CacheSearch(cache, "", 0, 200) == 1, "expired hidden")
+M.CachePrune(cache, 200, 10)
+assert(next(cache) ~= nil and #M.CacheSearch(cache, "", 0, 200) == 1)
+M.CacheAdd(cache, listing({ uniqueId = "x3" }), 300)
+M.CachePrune(cache, 300, 1)
+assert(#M.CacheSearch(cache, "", 0, 300) == 1)
+assert(M.FormatAge(30) == "moments" and M.FormatAge(600) == "10 min" and M.FormatAge(7200) == "2 h")
+-- autocomplete
+local sc = {}
+M.CacheAdd(sc, listing({ uniqueId = "s1", name = "Potion of Speed" }), 100)
+M.CacheAdd(sc, listing({ uniqueId = "s2", name = "Potion of Speed" }), 100)
+M.CacheAdd(sc, listing({ uniqueId = "s3", name = "Dreugh Wax" }), 100)
+M.CacheAdd(sc, listing({ uniqueId = "s4", name = "Spell Potion" }), 100)
+local sg = M.Suggest(sc, "pot", 100, 6)
+assert(#sg == 2 and sg[1] == "Potion of Speed" and sg[2] == "Spell Potion", "prefix first, distinct")
+assert(#M.Suggest(sc, "", 100, 6) == 0 and #M.Suggest(sc, "pot", 100, 1) == 1)
+assert(#M.Suggest(sc, "wax dreugh", 100, 6) == 1)
+-- sorting
+local so = {}
+M.CacheAdd(so, listing({ uniqueId = "o1", unitPrice = 10, price = 500, guildName = "B", secondsLeft = 900 }), 100)
+M.CacheAdd(so, listing({ uniqueId = "o2", unitPrice = 20, price = 100, guildName = "A", secondsLeft = 300 }), 100)
+assert(M.CacheSearch(so, "", 0, 100, "unit")[1].unitPrice == 10)
+assert(M.CacheSearch(so, "", 0, 100, "unit", true)[1].unitPrice == 20)
+assert(M.CacheSearch(so, "", 0, 100, "total")[1].price == 100)
+assert(M.CacheSearch(so, "", 0, 100, "time")[1].guildName == "A")
+assert(M.CacheSearch(so, "", 0, 100, "guild")[1].guildName == "A")
+-- market median, presets, rescan
+local mc = {}
+for i, p in ipairs({ 100, 110, 120, 130 }) do
+    M.CacheAdd(mc, listing({ uniqueId = "m" .. i, unitPrice = p, guildId = i }), 100)
+end
+local target = listing({ uniqueId = "mt", unitPrice = 50 })
+M.CacheAdd(mc, target, 100)
+assert(M.MarketMedian(mc, target, 100) == 115, "median excludes the listing itself")
+assert(M.MarketMedian({}, target, 100) == nil and M.MarketMedian(mc, target, 100, 10) == nil)
+local okm, why = M.Evaluate(rule({ ttcBasis = "median", belowPct = 50 }), target, { Median = 115 })
+assert(okm and why[1]:find("market median", 1, true))
+local pr = {}
+assert(M.AddPresets(pr, 1, 3) == 3 and M.AddPresets(pr) == #M.PRESETS - 3 and M.AddPresets(pr) == 0)
+assert(#M.CacheListings(mc, 100) == 5 and #M.CacheListings(mc, 10 ^ 9) == 0)
+-- TTC recorded listings import
+local ttcData = { AutoRecordEntries = { Guilds = {
+    G1 = { PlayerListings = {
+        ["@s"] = {
+            { ItemLink = "|H1:item:500:1:1:0|h|h", Amount = 4, TotalPrice = 400, ExpireTime = 5000 },
+            { ItemLink = "|H1:item:500:1:1:0|h|h", Amount = 1, TotalPrice = 90, ExpireTime = 50 },
+            { ItemLink = "bad", Amount = 1, TotalPrice = 90, ExpireTime = 5000 },
+        },
+    } },
+    Unknown = { PlayerListings = { ["@x"] = { { ItemLink = "|H1:item:501:1:1:0|h|h", Amount = 1, TotalPrice = 5, ExpireTime = 5000 } } } },
+} } }
+local ic = {}
+M.CacheAdd(ic, { name = "n", link = "l", stack = 4, price = 400, unitPrice = 100, seller = "@s", guildId = 7, itemKey = "500:1:1", secondsLeft = 100 }, 100)
+local imp = M.TtcListings(ttcData, { G1 = 8 }, {}, 100, function() return "Thing", 3 end)
+assert(#imp == 1 and imp[1].unitPrice == 100 and imp[1].guildId == 8 and imp[1].secondsLeft == 4900 and imp[1].name == "Thing", "expired, invalid and unknown-guild entries are skipped")
+assert(#M.TtcListings(ttcData, { G1 = 7 }, ic, 100, function() end) == 0, "listings already cached are not duplicated")
+assert(#M.TtcListings(nil, {}, {}, 100, function() end) == 0 and #M.TtcListings({}, {}, {}, 100, function() end) == 0)
+-- search filters: quality, max price, discount vs market median
+local fl = {}
+for i, p in ipairs({ 100, 100, 100, 100, 40 }) do
+    M.CacheAdd(fl, { name = "Wax", itemKey = "w", stack = 1, price = p, unitPrice = p, seller = "@s" .. i, guildId = 1,
+        guildName = "A", uniqueId = "f" .. i, quality = i == 5 and 3 or 1, secondsLeft = 1000 }, 0)
+end
+M.CacheAdd(fl, { name = "Rare", itemKey = "r", stack = 1, price = 5, unitPrice = 5, seller = "@z", guildId = 1,
+    guildName = "A", uniqueId = "fr", quality = 1, secondsLeft = 1000 }, 0)
+assert(#M.CacheSearch(fl, "", 0, 10, "unit", false, { minQuality = 3 }) == 1, "quality filter")
+assert(#M.CacheSearch(fl, "", 0, 10, "unit", false, { maxUnitPrice = 50 }) == 2, "max price filter")
+local cheap = M.CacheSearch(fl, "", 0, 10, "unit", false, { minDiscount = 30 })
+assert(#cheap == 1 and cheap[1].unitPrice == 40, "discount filter keeps only the real bargain; items without data excluded")
+assert(M.Discount(cheap[1], M.Medians(fl, 10)) == 60, "discount percent")
+assert(M.Medians(fl, 10).r == nil, "median needs 3 samples")
+assert(M.FormatMinutes(0) == "every visit" and M.FormatMinutes(15) == "15 min" and M.FormatMinutes(180) == "3 h")
+
+-- server price table fills in items with too few local listings
+local merged = M.MergeShared({ a = 5 }, { items = { a = { m = 9, n = 9 }, b = { m = 7, n = 5 }, c = { m = 1, n = 2 } } })
+assert(merged.a == 5 and merged.b == 7 and merged.c == nil, "shared medians only fill gaps and need 3 samples")
+local sharedHit = M.CacheSearch(fl, "rare", 0, 10, "unit", false, { minDiscount = 30, shared = { items = { r = { m = 100, n = 9 } } } })
+assert(#sharedHit == 1, "search discount uses shared medians")
+
 print("Model tests passed")

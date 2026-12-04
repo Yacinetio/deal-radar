@@ -1,4 +1,5 @@
 dofile("DealRadar\\Model.lua")
+local M = DealRadarModel
 
 local controls = {}
 local controlMethods = {}
@@ -27,6 +28,7 @@ function SCENE_MANAGER:ShowTopLevel(c) c:SetHidden(false) end
 function SCENE_MANAGER:HideTopLevel(c) c:SetHidden(true) end
 GuiRoot = {}
 EVENT_ADD_ON_LOADED, EVENT_TRADING_HOUSE_RESPONSE_RECEIVED, EVENT_OPEN_TRADING_HOUSE, MOUSE_BUTTON_INDEX_LEFT = 1, 2, 3, 1
+EVENT_TRADING_HOUSE_SEARCH_RESULTS_RECEIVED, EVENT_CLOSE_TRADING_HOUSE, BOTTOMLEFT = 4, 5, 8
 TOPLEFT, TOP, CENTER, CT_BACKDROP, CT_LABEL, CT_CONTROL, CT_EDITBOX = 1, 2, 3, 4, 5, 6, 7
 TRADING_HOUSE_RESULT_SEARCH_PENDING, TRADING_HOUSE_RESULT_SUCCESS = 10, 11
 POI_TYPE_WAYSHRINE = 1
@@ -76,6 +78,8 @@ CURT_MONEY = 1
 dofile("DealRadar\\DealRadar.lua")
 EVENT_MANAGER.events[EVENT_ADD_ON_LOADED](nil, "DealRadar")
 local app = DealRadar
+assert(#app.sv.rules == 3 and app.sv.rules[1].ttcBasis == "median", "preset filters seeded on first run")
+app.sv.rules = {}
 
 -- learning the trader and travelling
 EVENT_MANAGER.events[EVENT_OPEN_TRADING_HOUSE]()
@@ -119,9 +123,214 @@ traveled = nil
 controls.DealRadarTeleport.handlers.OnClicked()
 assert(traveled == nil, "unknown trader must not teleport")
 
+-- expired deals are pruned, rules beyond one page stay reachable
+now = 1000 + 3601
+SLASH_COMMANDS["/dealradar"]("deals")
+assert(#app.sv.deals == 0 and app.selectedDeal == nil, "expired deal pruned")
+now = 1000
+for _ = 1, 12 do controls.DealRadarRuleNew.handlers.OnClicked() end
+assert(app.rulePage == 2 and #app.sv.rules == 13)
+controls.DealRadarRuleRow3.handlers.OnClicked()
+assert(app.ruleIndex == 13, "row on page 2 selects rule 13")
+for _ = 1, 12 do table.remove(app.sv.rules) end
+
+-- one summary alert per scan with several deals
+app.sv.alerted = {}
+alerts = {}
+page[3] = {"Potion of Speed", 3, 1, "@c", 3600, 400, 1, "u3", 400, "|H1:item:100:1:1:0|h|h"}
+page[4] = {"Potion of Speed", 3, 1, "@d", 3600, 450, 1, "u4", 450, "|H1:item:100:1:1:0|h|h"}
+app.sv.rules[1].gapPct = 0
+app.sv.rules[1].maxUnitPrice = 1000
+EVENT_MANAGER.events[EVENT_TRADING_HOUSE_RESPONSE_RECEIVED](nil, TRADING_HOUSE_RESULT_SEARCH_PENDING, TRADING_HOUSE_RESULT_SUCCESS)
+assert(#alerts == 1 and alerts[1]:find("4 deals", 1, true), "single summary alert")
+page[3], page[4] = nil, nil
+
+-- search tab finds cached listings across guilds
+SLASH_COMMANDS["/dealradar"]("search")
+controls.DealRadarSearchBox:SetText("speed potion")
+assert(app.searchRows[1].data and app.searchRows[1].data.unitPrice == 100, "cheapest result first")
+controls.DealRadarSearchBox:SetText("nothing here")
+assert(app.searchRows[1].data == nil, "no results")
+controls.DealRadarSearchBox:SetText("pot")
+assert(app.suggestRows[1].name == "Potion of Speed" and controls.DealRadarSuggest1.hidden == false, "autocomplete shown")
+assert(controls.DealRadarSuggest2.hidden == true)
+controls.DealRadarSuggest1.handlers.OnClicked()
+assert(controls.DealRadarSearchBox.text == "Potion of Speed" and controls.DealRadarSuggest1.hidden == true, "suggestion picked")
+assert(app.searchRows[1].data ~= nil, "pick filters results")
+controls.DealRadarSearchBox:SetText("zzz")
+assert(controls.DealRadarSuggest1.hidden == true)
+controls.DealRadarSearchBox:SetText("")
+controls.DealRadarSearch1.handlers.OnMouseUp(nil, MOUSE_BUTTON_INDEX_LEFT, true)
+assert(app.selectedResult and controls.DealRadarSearchDetail.text:find("Per unit", 1, true))
+
+-- sort buttons and per-row teleport
+controls.DealRadarSorttotal.handlers.OnClicked()
+assert(app.searchSort == "total" and app.searchDesc == false)
+controls.DealRadarSorttotal.handlers.OnClicked()
+assert(app.searchDesc == true, "second click reverses")
+app.sv.traders = { [77] = { node = 2, nodeName = "Near shrine", time = now } }
+traveled = nil
+controls.DealRadarSearch1Tp.handlers.OnClicked()
+assert(traveled == 2, "row TP travels to the guild's wayshrine")
+
+-- launcher icon can be hidden and repositioned
+assert(controls.DealRadarIcon.hidden == false)
+SLASH_COMMANDS["/dealradar"]("icon")
+assert(app.sv.showIcon == false and controls.DealRadarIcon.hidden == true)
+SLASH_COMMANDS["/dealradar"]("icon")
+controls.DealRadarIcon.handlers.OnMouseUp(nil, MOUSE_BUTTON_INDEX_LEFT, true)
+assert(controls.DealRadarWindow.hidden == true, "icon click toggles the window")
+
+-- the stock search-results event feeds the cache and autocomplete with real page data
+app.sv.cache, app.sv.alerted, app.sv.deals = {}, {}, {}
+EVENT_MANAGER.events[EVENT_TRADING_HOUSE_SEARCH_RESULTS_RECEIVED](nil, 77, #page, 0, false)
+local cached = 0
+for _ in pairs(app.sv.cache) do cached = cached + 1 end
+assert(cached == #page, "results event stores every listing")
+assert(app.lastScan.items == #page and app:StatusText():find(tostring(#page) .. " saved listings", 1, true))
+app.suggestOn = true
+app.searchText = "spe"
+app:RefreshSearch()
+assert(app.suggestRows[1].name == "Potion of Speed", "autocomplete uses stored listings")
+-- a failing handler reports instead of throwing
+local oldRead = GetTradingHouseSearchResultItemInfo
+GetTradingHouseSearchResultItemInfo = function() error("boom") end
+EVENT_MANAGER.events[EVENT_TRADING_HOUSE_SEARCH_RESULTS_RECEIVED](nil, 77, 1, 0, false)
+GetTradingHouseSearchResultItemInfo = oldRead
+assert(chat[#chat]:find("boom", 1, true), "error surfaced in chat")
+
+-- rescanning saved listings finds deals against the market median, silently
+app.sv.cache, app.sv.deals, app.sv.alerted, app.sv.enabled = {}, {}, {}, true
+app.sv.rules = { M.PresetRule(1) }
+for i, p in ipairs({ 100, 100, 100, 10 }) do
+    M.CacheAdd(app.sv.cache, { name = "Dreugh Wax", itemKey = "7:1:1", stack = 1, price = p, unitPrice = p,
+        seller = "@s" .. i, guildId = 77, guildName = "Test Guild", uniqueId = "w" .. i, secondsLeft = 3600 }, now)
+end
+local alertsBefore = #alerts
+assert(app:RescanCache() == 1 and #app.sv.deals == 1 and app.sv.deals[1].unitPrice == 10, "median deal found")
+assert(#alerts == alertsBefore, "rescan is silent")
+assert(app:RescanCache() == 0, "no duplicates on second rescan")
+controls.DealRadarRulePresets.handlers.OnClicked()
+assert(#app.sv.rules == #M.PRESETS)
+
+-- store scanner pages through results and stops at the end
+local timers, requests = {}, {}
+function zo_callLater(fn) timers[#timers + 1] = fn end
+INTERACTION_TRADINGHOUSE = 7
+local interaction, cooldown = 7, 0
+function GetInteractionType() return interaction end
+function GetTradingHouseCooldownRemaining() return cooldown end
+function ClearAllTradingHouseSearchTerms() end
+function SelectTradingHouseGuildId() end
+function ExecuteTradingHouseSearch(p, _, _, keep) requests[#requests + 1] = { p, keep } end
+app.sv.cache, app.sv.deals, app.sv.alerted, app.sv.enabled, app.sv.rules = {}, {}, {}, true, {}
+app:StartScan(false)
+assert(app.scan and #requests == 1 and requests[1][1] == 0 and not requests[1][2], "first page requested")
+EVENT_MANAGER.events[EVENT_TRADING_HOUSE_SEARCH_RESULTS_RECEIVED](nil, 77, 2, 0, true)
+cooldown = 1000
+table.remove(timers)()
+assert(#requests == 1, "waits for cooldown")
+cooldown = 0
+table.remove(timers)()
+assert(#requests == 2 and requests[2][1] == 1 and requests[2][2], "second page requested")
+EVENT_MANAGER.events[EVENT_TRADING_HOUSE_SEARCH_RESULTS_RECEIVED](nil, 77, 2, 1, false)
+table.remove(timers)()
+assert(app.scan == nil and chat[#chat]:find("finished", 1, true), "scan finished")
+app:StartScan(false)
+interaction = 0
+table.remove(timers)()
+assert(app.scan == nil, "scan stops when leaving trader")
+interaction = 7
+zo_callLater = function() end
+
+-- TTC import through the add-on
+local cachedBefore = app:CacheSummary()
+TamrielTradeCentre = nil
+local none = app:ImportTtc()
+assert(none == 0, "no TTC means nothing imported")
+function GetItemLinkName() return "Imported thing" end
+function GetItemLinkQuality() return 2 end
+TamrielTradeCentre = { Data = { AutoRecordEntries = { Guilds = { ["Test Guild"] = { PlayerListings = { ["@seller"] = {
+    { ItemLink = "|H1:item:777:1:1:0|h|h", Amount = 2, TotalPrice = 200, ExpireTime = GetTimeStamp() + 5000 },
+} } } } } } }
+local importedCount = app:ImportTtc()
+assert(importedCount == 1 and app:CacheSummary() == cachedBefore + 1, "TTC listing imported")
+assert(app:ImportTtc() == 0, "second import adds nothing")
+TamrielTradeCentre = nil
+
+-- scan all: switches between the trader's stores, skipping guilds without a store
+local selected = 77
+function GetSelectedTradingHouseGuildId() return selected end
+function SelectTradingHouseGuildId(id) selected = id end
+function GetNumTradingHouseGuilds() return 2 end
+function GetTradingHouseGuildDetails(i) return ({ 77, 88 })[i], "Guild" .. i, 1 end
+requests, timers = {}, {}
+function zo_callLater(fn) timers[#timers + 1] = fn end
+app:StartScan(true)
+assert(app.scan and #app.scan.ids == 2 and app.scan.ids[2] == 88, "store guilds listed")
+local function tick() local t = table.remove(timers) assert(t, "timer pending") t() end
+tick()
+assert(#requests >= 1 and requests[#requests][1] == 0, "first store page 0")
+EVENT_MANAGER.events[EVENT_TRADING_HOUSE_SEARCH_RESULTS_RECEIVED](nil, 77, 2, 0, false)
+local before = #requests
+for _ = 1, 10 do if #requests > before then break end tick() end
+assert(selected == 88 and #requests == before + 1, "switched to second store and requested it")
+EVENT_MANAGER.events[EVENT_TRADING_HOUSE_SEARCH_RESULTS_RECEIVED](nil, 88, 2, 0, false)
+tick()
+assert(app.scan == nil, "both stores scanned")
+selected = 77
+zo_callLater = function() end
+
+-- auto-scan on opening a trader respects the configured interval
+function zo_callLater(fn) timers[#timers + 1] = fn end
+timers, requests = {}, {}
+app.sv.autoScan, app.sv.autoScanMinutes, app.sv.lastFullScan = true, 30, -100000
+EVENT_MANAGER.events[EVENT_OPEN_TRADING_HOUSE]()
+assert(#timers > 0, "auto-scan scheduled: " .. tostring(chat[#chat]))
+tick()
+app:FinishScan()
+assert(app.sv.lastFullScan == now, "full scan time recorded")
+timers = {}
+EVENT_MANAGER.events[EVENT_OPEN_TRADING_HOUSE]()
+assert(#timers == 0 and not app.scan, "skipped inside the interval")
+app.sv.autoScanMinutes = 0
+EVENT_MANAGER.events[EVENT_OPEN_TRADING_HOUSE]()
+tick()
+assert(app.scan, "interval 0 scans on every visit")
+app:FinishScan("stopped")
+app.sv.autoScan = false
+timers = {}
+EVENT_MANAGER.events[EVENT_OPEN_TRADING_HOUSE]()
+assert(#timers == 0, "auto-scan can be disabled")
+controls.DealRadarSetautoScanEvery.handlers.OnClicked()
+assert(app.sv.autoScanMinutes == 5, "interval button cycles")
+assert(controls.DealRadarSetautoScanEvery.text:find("5 min", 1, true))
+zo_callLater = function() end
+
+-- search filters narrow the list from the UI buttons
+app.sv.cache = {}
+for i, p in ipairs({ 100, 100, 100, 40 }) do
+    M.CacheAdd(app.sv.cache, { name = "Filter Item", itemKey = "fi", stack = 1, price = p, unitPrice = p, seller = "@f" .. i,
+        guildId = 77, guildName = "Test Guild", uniqueId = "fi" .. i, quality = i == 4 and 4 or 1, secondsLeft = 3600 }, now)
+end
+SLASH_COMMANDS["/dealradar"]("search")
+app.searchText = "filter"
+app:RefreshSearch()
+assert(controls.DealRadarSearch4.hidden ~= true and controls.DealRadarSearch5.hidden == true, "4 results unfiltered")
+controls.DealRadarFilterdiscount.handlers.OnClicked()
+controls.DealRadarFilterdiscount.handlers.OnClicked()
+controls.DealRadarFilterdiscount.handlers.OnClicked()
+assert(app.searchFilters.minDiscount == 30 and controls.DealRadarSearch2.hidden == true and controls.DealRadarSearch1.hidden ~= true, "discount filter applied")
+controls.DealRadarFilterreset.handlers.OnClicked()
+assert(app.searchFilters.minDiscount == 0 and controls.DealRadarSearch4.hidden ~= true, "reset filters")
+controls.DealRadarFilterquality.handlers.OnClicked()
+assert(controls.DealRadarFilterquality.text == "Quality: White+")
+app.searchFilters.minQuality, app.searchText = 0, ""
+
 -- disabled monitoring
 app.sv.enabled = false
 app.sv.alerted = {}
+local before = #app.sv.deals
 EVENT_MANAGER.events[EVENT_TRADING_HOUSE_RESPONSE_RECEIVED](nil, TRADING_HOUSE_RESULT_SEARCH_PENDING, TRADING_HOUSE_RESULT_SUCCESS)
-assert(#app.sv.deals == 1)
+assert(#app.sv.deals == before)
 print("Integration tests passed")

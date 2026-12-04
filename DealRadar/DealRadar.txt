@@ -7,4 +7,5 @@
 ## OptionalDependsOn: TamrielTradeCentre
 
 Model.lua
+PriceData.lua
 DealRadar.lua
