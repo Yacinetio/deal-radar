@@ -75,6 +75,24 @@ end
 function GetTradingHouseSearchResultItemLink(i) return page[i][10] end
 CURT_MONEY = 1
 
+-- tooltip and sell-tab fakes (hooks are installed when the add-on loads)
+BAG_BACKPACK = 1
+local tipLines = {}
+ItemTooltip = {}
+function ItemTooltip:SetBagItem() end
+function ItemTooltip:SetLink() end
+function ItemTooltip:AddLine(text) tipLines[#tipLines + 1] = text end
+local postedPrice
+TRADING_HOUSE = {}
+function TRADING_HOUSE:OnPendingPostItemUpdated() end
+function TRADING_HOUSE:SetPendingPostPrice(p) postedPrice = p end
+function ZO_PostHook(obj, name, fn)
+    local original = obj[name]
+    obj[name] = function(...) original(...) fn(...) end
+end
+function GetItemLink(bag, slot) return "|H1:item:100:1:1:0|h|h" end
+function GetSlotStackSize() return 4 end
+
 dofile("DealRadar\\DealRadar.lua")
 EVENT_MANAGER.events[EVENT_ADD_ON_LOADED](nil, "DealRadar")
 local app = DealRadar
@@ -326,6 +344,43 @@ assert(app.searchFilters.minDiscount == 0 and controls.DealRadarSearch4.hidden ~
 controls.DealRadarFilterquality.handlers.OnClicked()
 assert(controls.DealRadarFilterquality.text == "Quality: White+")
 app.searchFilters.minQuality, app.searchText = 0, ""
+
+-- price info in tooltips, sell price suggestion, /dealradar price
+app.sv.cache = {}
+for i, p in ipairs({ 100, 200, 300 }) do
+    M.CacheAdd(app.sv.cache, { name = "Potion of Speed", itemKey = "100:1:1", stack = 1, price = p, unitPrice = p,
+        seller = "@t" .. i, guildId = i, uniqueId = "t" .. i, secondsLeft = 3600 }, now)
+end
+tipLines = {}
+ItemTooltip:SetBagItem(BAG_BACKPACK, 5)
+assert(#tipLines == 2 and tipLines[1]:find("median 200") and tipLines[1]:find("3 listings, 3 stores") and tipLines[2]:find("Stack of 4 at median: 800"), tipLines[1])
+app.sv.tooltips = false
+tipLines = {}
+ItemTooltip:SetBagItem(BAG_BACKPACK, 5)
+assert(#tipLines == 0, "tooltip setting off")
+app.sv.tooltips = true
+tipLines = {}
+ItemTooltip:SetLink("|H1:item:999:1:1:0|h|h")
+assert(#tipLines == 0, "no lines without data")
+
+chat = {}
+TRADING_HOUSE:OnPendingPostItemUpdated(5, true)
+assert(postedPrice == 800, "stack of 4 at median 200: " .. tostring(postedPrice))
+assert(chat[#chat]:find("Suggested price 800"), chat[#chat])
+postedPrice = nil
+TRADING_HOUSE:OnPendingPostItemUpdated(5, false)
+app.sv.autoPrice = false
+TRADING_HOUSE:OnPendingPostItemUpdated(5, true)
+assert(postedPrice == nil, "no price when cleared or disabled")
+app.sv.autoPrice = true
+
+chat = {}
+SLASH_COMMANDS["/dealradar"]("price |H1:item:100:1:1:0|h[Potion]|h")
+assert(#chat == 2 and chat[1]:find("median 200") and chat[2]:find("Suggested unit sell price: 200"), table.concat(chat, "|"))
+app.sv.cache = {}
+chat = {}
+SLASH_COMMANDS["/dealradar"]("price |H1:item:100:1:1:0|h[Potion]|h")
+assert(chat[1]:find("No price data"))
 
 -- disabled monitoring
 app.sv.enabled = false

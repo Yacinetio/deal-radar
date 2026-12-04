@@ -31,6 +31,13 @@ When you open a guild trader, Deal Radar scans all your guild stores automatical
 
 You can also scan manually: open the Search tab and press **Scan this store** (or **Scan all my guilds**, which switches through each store). The add-on pages through every result for you, respecting the store's cooldown, and saves them all. Stop with **Stop scan**, `/dealradar stop`, or by leaving the trader. Commands: `/dealradar scan`, `scanall`, `stop`, `status`, `debug` (prints every store event and scan step in grey chat lines, useful for bug reports). You must stay at the trader (ESO gives no remote access), and very large stores may take minutes or come back incomplete.
 
+## Prices in tooltips and when selling
+
+- **Tooltips:** every item tooltip (bag, loot, vendor, guild store, mail, chat links) gets a Deal Radar line with the median, lowest and highest unit price over all listings you have seen, and the stack value. If the shared server table has the item, a "Shared data" line is added too.
+- **Sell price suggestion:** when you put an item up for sale, the price is filled in from the market median (local data first, else the shared table; needs 3 listings) and a chat line explains it. You can still edit it.
+- **Price check:** `/dealradar price [shift-click an item]` prints the same numbers in chat.
+- Both can be switched off in the Settings tab.
+
 ## Web view of your listings
 
 `pip install lupa`, then `python tools/export_web.py` after `/reloadui` or logout (ESO writes saved data only then). It reads your SavedVariables and writes `deal_radar_listings.html`: a sortable, searchable table of every listing you have scanned, with guild filter and % vs market median. Optional arguments: the SavedVariables path and the output file. This only contains data from your own scans.

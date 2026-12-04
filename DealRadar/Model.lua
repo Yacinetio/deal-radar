@@ -365,6 +365,51 @@ function M.Discount(e, medians)
     return (1 - e.unitPrice / m) * 100
 end
 
+-- Per-unit price statistics for one item over all unexpired cached listings; nil when there are none.
+function M.ItemStats(cache, itemKey, now)
+    local prices, stores, storeCount, sum = {}, {}, 0, 0
+    for _, e in pairs(cache) do
+        if e.itemKey == itemKey and e.unitPrice and not (e.expiresAt and now >= e.expiresAt) then
+            prices[#prices + 1] = e.unitPrice
+            sum = sum + e.unitPrice
+            local g = e.guildId or 0
+            if not stores[g] then stores[g] = true storeCount = storeCount + 1 end
+        end
+    end
+    local n = #prices
+    if n == 0 then return nil end
+    table.sort(prices)
+    local mid = math.floor(n / 2)
+    local median = n % 2 == 1 and prices[mid + 1] or (prices[mid] + prices[mid + 1]) / 2
+    return { n = n, min = prices[1], max = prices[n], avg = sum / n, median = median, stores = storeCount }
+end
+
+-- Tooltip lines from local stats and/or the server price entry (shared = { m, lo, n }); stack is optional.
+function M.PriceLines(stats, shared, stack)
+    local lines = {}
+    if stats then
+        lines[#lines + 1] = string.format("Deal Radar: median %s | low %s | high %s (%d listing%s, %d store%s)",
+            M.FormatGold(stats.median), M.FormatGold(stats.min), M.FormatGold(stats.max),
+            stats.n, stats.n == 1 and "" or "s", stats.stores, stats.stores == 1 and "" or "s")
+    end
+    if shared and shared.n and shared.n >= 3 and shared.m then
+        lines[#lines + 1] = string.format("Shared data: median %s | low %s (%d listings)",
+            M.FormatGold(shared.m), M.FormatGold(shared.lo), shared.n)
+    end
+    local unit = (stats and stats.n >= 3 and stats.median) or (shared and shared.n and shared.n >= 3 and shared.m) or nil
+    if unit and stack and stack > 1 then
+        lines[#lines + 1] = string.format("Stack of %d at median: %s", stack, M.FormatGold(unit * stack))
+    end
+    return lines
+end
+
+-- Suggested unit sell price: the local median, else the shared median; both need 3 samples. Returns price, source.
+function M.SuggestPrice(stats, shared)
+    if stats and stats.n >= 3 then return math.floor(stats.median + 0.5), "local" end
+    if shared and shared.n and shared.n >= 3 and shared.m then return math.floor(shared.m + 0.5), "shared" end
+    return nil
+end
+
 -- filters (all optional): minQuality, maxUnitPrice, minDiscount (percent below market median).
 -- Every word of the query must appear in the item name. sort: one of M.SEARCH_SORTS (default unit price).
 function M.CacheSearch(cache, query, guildId, now, sort, descending, filters)

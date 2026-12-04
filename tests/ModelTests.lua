@@ -178,4 +178,25 @@ assert(merged.a == 5 and merged.b == 7 and merged.c == nil, "shared medians only
 local sharedHit = M.CacheSearch(fl, "rare", 0, 10, "unit", false, { minDiscount = 30, shared = { items = { r = { m = 100, n = 9 } } } })
 assert(#sharedHit == 1, "search discount uses shared medians")
 
+-- item statistics, tooltip lines and suggested price
+local sc = {}
+for i, p in ipairs({ 100, 200, 300 }) do
+    M.CacheAdd(sc, { itemKey = "i", stack = 1, price = p, unitPrice = p, seller = "@" .. i, guildId = i % 2, uniqueId = "u" .. i, secondsLeft = 100 }, 10)
+end
+M.CacheAdd(sc, { itemKey = "i", stack = 1, price = 1, unitPrice = 1, seller = "@x", guildId = 1, uniqueId = "ux", secondsLeft = 5 }, 10)
+local st = M.ItemStats(sc, "i", 12)
+assert(st.n == 4 and st.min == 1 and st.max == 300 and st.median == 150 and st.stores == 2, "stats include everything unexpired")
+st = M.ItemStats(sc, "i", 20)
+assert(st.n == 3 and st.min == 100 and st.median == 200 and st.avg == 200, "expired excluded")
+assert(M.ItemStats(sc, "none", 20) == nil)
+local lines = M.PriceLines(st, { n = 5, m = 210, lo = 150 }, 10)
+assert(#lines == 3 and lines[1]:find("median 200") and lines[2]:find("Shared data: median 210") and lines[3]:find("Stack of 10 at median: 2,000"))
+assert(#M.PriceLines(nil, nil, 5) == 0)
+assert(#M.PriceLines(nil, { n = 2, m = 1 }, 1) == 0, "shared needs 3 samples")
+local price, src = M.SuggestPrice(st, nil)
+assert(price == 200 and src == "local")
+price, src = M.SuggestPrice({ n = 2, median = 5 }, { n = 4, m = 99.6 })
+assert(price == 100 and src == "shared")
+assert(M.SuggestPrice({ n = 2, median = 5 }, nil) == nil and M.SuggestPrice(nil, nil) == nil)
+
 print("Model tests passed")

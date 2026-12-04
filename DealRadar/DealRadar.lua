@@ -17,7 +17,7 @@ local DISCOUNT_STEPS = { 0, 10, 20, 30, 50 }
 local PRICE_STEPS = { 0, 100, 500, 1000, 5000, 10000, 50000, 100000 }
 local DEFAULTS = {
     enabled = true, sound = true, chat = true, announce = true, toast = true, showIcon = true,
-    autoScan = true, autoScanMinutes = 30, lastFullScan = 0,
+    autoScan = true, autoScanMinutes = 30, lastFullScan = 0, tooltips = true, autoPrice = true,
     cooldownHours = 6, rules = {}, deals = {}, alerted = {}, traders = {}, ignoredSellers = {}, cache = {},
 }
 
@@ -313,6 +313,97 @@ function app:HandleResults(guildId, count, page, hasMore)
         self:OnScanResults(guildId, count, page, hasMore)
     end
     if self.window and not self.window:IsHidden() and self.tab == "search" then self:RefreshSearch() end
+end
+
+-- Item prices in tooltips and sell price suggestion ---------------------------
+
+local function sharedEntry(key)
+    return DealRadarPriceData and DealRadarPriceData.items and DealRadarPriceData.items[key] or nil
+end
+
+local function priceLines(link, stack)
+    local key = M.ItemKey(link)
+    if not key then return {}, nil end
+    local stats = M.ItemStats(app.sv.cache, key, GetTimeStamp())
+    return M.PriceLines(stats, sharedEntry(key), stack), M.SuggestPrice(stats, sharedEntry(key))
+end
+
+-- Wraps tooltip[method] so every item tooltip it shows gets our price lines. linkFor(...) -> link, stack.
+local function hookTooltip(tooltip, method, linkFor)
+    local original = tooltip and tooltip[method]
+    if not original then return end
+    tooltip[method] = function(self, ...)
+        local result = original(self, ...)
+        local ok, err = pcall(function(...)
+            if not (app.sv and app.sv.tooltips) then return end
+            local link, stack = linkFor(...)
+            if not link then return end
+            for _, text in ipairs((priceLines(link, stack))) do
+                self:AddLine(text, "ZoFontGame", 0.37, 0.78, 0.9)
+            end
+        end, ...)
+        if not ok then dbg("tooltip: " .. tostring(err)) end
+        return result
+    end
+end
+
+local function installTooltipHooks()
+    local function stackOf(fn, ...) return fn and select(4, fn(...)) end
+    for _, tip in ipairs({ ItemTooltip, PopupTooltip }) do
+        hookTooltip(tip, "SetLink", function(link) return link end)
+    end
+    hookTooltip(ItemTooltip, "SetBagItem", function(bag, slot)
+        return GetItemLink(bag, slot), GetSlotStackSize and GetSlotStackSize(bag, slot)
+    end)
+    hookTooltip(ItemTooltip, "SetTradingHouseItem", function(i)
+        return GetTradingHouseSearchResultItemLink(i), stackOf(GetTradingHouseSearchResultItemInfo, i)
+    end)
+    if GetTradingHouseListingItemLink then
+        hookTooltip(ItemTooltip, "SetTradingHouseListing", function(i)
+            return GetTradingHouseListingItemLink(i), stackOf(GetTradingHouseListingItemInfo, i)
+        end)
+    end
+    if GetLootItemLink then hookTooltip(ItemTooltip, "SetLootItem", function(id) return GetLootItemLink(id) end) end
+    if GetStoreItemLink then hookTooltip(ItemTooltip, "SetStoreItem", function(i) return GetStoreItemLink(i) end) end
+    if GetAttachedItemLink then
+        hookTooltip(ItemTooltip, "SetAttachedMailItem", function(mail, i) return GetAttachedItemLink(mail, i) end)
+    end
+end
+
+-- When an item is put up for sale, fills in the sell price from the market median (like TTC's auto recommend).
+function app:OnPendingPost(slotId, isPending)
+    if not (self.sv.autoPrice and isPending and slotId) then return end
+    local link = GetItemLink(BAG_BACKPACK, slotId)
+    local key = M.ItemKey(link)
+    if not key then return end
+    local stats = M.ItemStats(self.sv.cache, key, GetTimeStamp())
+    local unit, source = M.SuggestPrice(stats, sharedEntry(key))
+    if not unit then
+        say("No price data for this item yet, set the price yourself.")
+        return
+    end
+    local stack = GetSlotStackSize and GetSlotStackSize(BAG_BACKPACK, slotId) or 1
+    local total = unit * math.max(stack, 1)
+    TRADING_HOUSE:SetPendingPostPrice(total)
+    zo_callLater(function() TRADING_HOUSE:SetPendingPostPrice(total) end, 50) -- the stock UI resets it once
+    say(string.format("Suggested price %s (%s per unit, %s data, %s).", M.FormatGold(total), M.FormatGold(unit), source,
+        stats and (stats.n .. " listings") or "server table"))
+end
+
+function app:PrintPrice(link)
+    local lines, unit = priceLines(link, nil)
+    if #lines == 0 then say("No price data for that item yet.") return end
+    for _, text in ipairs(lines) do say(text) end
+    if unit then say("Suggested unit sell price: " .. M.FormatGold(unit)) end
+end
+
+local function installSellHook()
+    if TRADING_HOUSE and ZO_PostHook and TRADING_HOUSE.OnPendingPostItemUpdated then
+        ZO_PostHook(TRADING_HOUSE, "OnPendingPostItemUpdated", function(_, slotId, isPending)
+            local ok, err = pcall(app.OnPendingPost, app, slotId, isPending)
+            if not ok then dbg("sell hook: " .. tostring(err)) end
+        end)
+    end
 end
 
 function app:Guarded(fn, ...)
@@ -668,6 +759,8 @@ function app:RefreshSettings()
     self.settingButtons.icon:SetText("Launcher icon: " .. yn(sv.showIcon))
     self.settingButtons.autoScan:SetText("Auto-scan all stores on opening a trader: " .. yn(sv.autoScan))
     self.settingButtons.autoScanEvery:SetText("Auto-scan at most every: " .. M.FormatMinutes(sv.autoScanMinutes))
+    self.settingButtons.tooltips:SetText("Prices in item tooltips: " .. yn(sv.tooltips))
+    self.settingButtons.autoPrice:SetText("Suggest sell price when posting: " .. yn(sv.autoPrice))
 end
 
 function app:ApplyIcon()
@@ -1152,6 +1245,8 @@ function app:CreateUI()
         end
         sv.autoScanMinutes = nextValue
     end, 350)
+    setting("tooltips", 410, function(sv) sv.tooltips = not sv.tooltips end, 350)
+    setting("autoPrice", 455, function(sv) sv.autoPrice = not sv.autoPrice end, 350)
     add("settings", button(window, "ResetIcon", 25, 545, 300, 32, "Reset icon position", function()
         self.sv.iconX, self.sv.iconY = nil, nil
         self:ApplyIcon()
@@ -1161,7 +1256,7 @@ function app:CreateUI()
         self.selectedResult = nil
         say("Search cache cleared.")
     end))
-    add("settings", label(window, "SettingsHelp", 350, 130, 570, 360, "ZoFontGameSmall",
+    add("settings", label(window, "SettingsHelp", 350, 130, 570, 270, "ZoFontGameSmall",
         "Deal Radar can only check listings your game client has loaded. Search or browse a guild store and every result page is evaluated against your rules.\n\n" ..
         "Teleport goes to the wayshrine that was nearest to that guild's trader when you last opened it. Traders change weekly, so re-open a trader after rotation.\n\n" ..
         "TTC comparisons need Tamriel Trade Centre installed with price data for the item."))
@@ -1201,7 +1296,9 @@ local function onLoaded(_, addonName)
     app:CreateUI()
     app:CreateIcon()
     app:CreateScanBar()
-    EVENT_MANAGER:RegisterForEvent(NAME, EVENT_TRADING_HOUSE_SEARCH_RESULTS_RECEIVED,     function(_, guildId, numItems, page, hasMore)
+    installTooltipHooks()
+    installSellHook()
+    EVENT_MANAGER:RegisterForEvent(NAME, EVENT_TRADING_HOUSE_SEARCH_RESULTS_RECEIVED, function(_, guildId, numItems, page, hasMore)
             app:Guarded(app.OnSearchResults, guildId, numItems, page, hasMore)
     end)
     EVENT_MANAGER:RegisterForEvent(NAME, EVENT_TRADING_HOUSE_RESPONSE_RECEIVED, function(_, responseType, result)
@@ -1224,9 +1321,13 @@ local function onLoaded(_, addonName)
     EVENT_MANAGER:RegisterForEvent(NAME, EVENT_CLOSE_TRADING_HOUSE, function()
         app:Guarded(app.OnTraderClosed)
     end)
-    SLASH_COMMANDS["/dealradar"] = function(arg)
-        arg = (arg or ""):lower()
-        if arg == "rules" or arg == "settings" or arg == "deals" or arg == "search" then app:Open(arg)
+    SLASH_COMMANDS["/dealradar"] = function(raw)
+        raw = raw or ""
+        local arg = raw:lower()
+        if arg:sub(1, 5) == "price" then
+            local link = raw:match("|H.-|h.-|h")
+            if link then app:PrintPrice(link) else say("Usage: /dealradar price [shift-click an item link]") end
+        elseif arg == "rules" or arg == "settings" or arg == "deals" or arg == "search" then app:Open(arg)
         elseif arg == "status" then
             local s = app.scan
             say(app:StatusText() .. (s and string.format(" | scanning: %d pages, %d listings", s.pages, s.items) or ""))
