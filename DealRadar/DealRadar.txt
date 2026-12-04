@@ -1,0 +1,10 @@
+## Title: Deal Radar
+## Description: Alerts for cheap or mispriced guild store listings, with Tamriel Trade Centre comparison and wayshrine travel.
+## Author: Deal Radar contributors
+## Version: 0.1.0
+## APIVersion: 101050
+## SavedVariables: DealRadarSavedVariables
+## OptionalDependsOn: TamrielTradeCentre
+
+Model.lua
+DealRadar.lua
